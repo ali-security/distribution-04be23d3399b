@@ -19,6 +19,11 @@ import (
 // TestHTTPSink mocks out an http endpoint and notifies it under a couple of
 // conditions, ensuring correct behavior.
 func TestHTTPSink(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected %s request to redirect target", r.Method)
+	}))
+	defer target.Close()
+
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 		if r.Method != "POST" {
@@ -47,6 +52,16 @@ func TestHTTPSink(t *testing.T) {
 		if err := dec.Decode(&envelope); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			t.Fatalf("error decoding request body: %v", err)
+			return
+		}
+
+		switch r.URL.Path {
+		case "/redirect":
+			w.Header().Set("Location", target.URL)
+		case "/relative-redirect":
+			w.Header().Set("Location", "/target")
+		case "/target":
+			t.Error("followed a same-origin redirect")
 			return
 		}
 
@@ -113,8 +128,9 @@ func TestHTTPSink(t *testing.T) {
 	for _, tc := range []struct {
 		events     []Event // events to send
 		url        string
-		failure    bool // true if there should be a failure.
-		statusCode int  // if not set, no status code should be incremented.
+		path       string // path on the test server, used when url is not set.
+		failure    bool   // true if there should be a failure.
+		statusCode int    // if not set, no status code should be incremented.
 	}{
 		{
 			statusCode: http.StatusOK,
@@ -131,6 +147,44 @@ func TestHTTPSink(t *testing.T) {
 		},
 		{
 			statusCode: http.StatusTemporaryRedirect,
+		},
+		{
+			// Cross-origin redirects must not be followed.
+			statusCode: http.StatusMovedPermanently,
+			path:       "/redirect",
+			events: []Event{
+				createTestEvent("push", "library/test", layerMediaType)},
+		},
+		{
+			statusCode: http.StatusFound,
+			path:       "/redirect",
+			events: []Event{
+				createTestEvent("push", "library/test", layerMediaType)},
+		},
+		{
+			statusCode: http.StatusSeeOther,
+			path:       "/redirect",
+			events: []Event{
+				createTestEvent("push", "library/test", layerMediaType)},
+		},
+		{
+			statusCode: http.StatusTemporaryRedirect,
+			path:       "/redirect",
+			events: []Event{
+				createTestEvent("push", "library/test", layerMediaType)},
+		},
+		{
+			statusCode: http.StatusPermanentRedirect,
+			path:       "/redirect",
+			events: []Event{
+				createTestEvent("push", "library/test", layerMediaType)},
+		},
+		{
+			// Same-origin redirects must not be followed either.
+			statusCode: http.StatusTemporaryRedirect,
+			path:       "/relative-redirect",
+			events: []Event{
+				createTestEvent("push", "library/test", layerMediaType)},
 		},
 		{
 			statusCode: http.StatusBadRequest,
@@ -155,7 +209,11 @@ func TestHTTPSink(t *testing.T) {
 
 		url := tc.url
 		if url == "" {
-			url = server.URL + "/"
+			path := tc.path
+			if path == "" {
+				path = "/"
+			}
+			url = server.URL + path
 		}
 		// setup endpoint to respond with expected status code.
 		url += fmt.Sprintf("?status=%v", tc.statusCode)

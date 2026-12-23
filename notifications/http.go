@@ -39,6 +39,11 @@ func newHTTPSink(u string, timeout time.Duration, headers http.Header, transport
 				headers:   headers,
 			},
 			Timeout: timeout,
+			// Keep credentials and event data on the configured endpoint.
+			// Write treats the original 3xx response as successful delivery.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }
