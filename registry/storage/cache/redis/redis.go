@@ -210,7 +210,36 @@ func (rsrbds *repositoryScopedRedisBlobDescriptorService) Clear(ctx context.Cont
 		return distribution.ErrBlobUnknown
 	}
 
-	return rsrbds.upstream.Clear(ctx, dgst)
+	// Remove the repository membership and the repository scoped descriptor
+	// together with the global descriptor in a single transaction. Clearing
+	// only the global descriptor leaves the repository membership behind, so
+	// a peer repository warming the shared descriptor would make the blob
+	// visible again through this repository.
+	if err := conn.Send("MULTI"); err != nil {
+		return err
+	}
+	if err := conn.Send("SREM", rsrbds.repositoryBlobSetKey(rsrbds.repo), dgst); err != nil {
+		return err
+	}
+	if err := conn.Send("DEL", rsrbds.blobDescriptorHashKey(dgst)); err != nil {
+		return err
+	}
+	if err := conn.Send("HDEL", rsrbds.upstream.blobDescriptorHashKey(dgst), "digest", "size", "mediatype"); err != nil {
+		return err
+	}
+
+	replies, err := redis.Values(conn.Do("EXEC"))
+	if err != nil {
+		return err
+	}
+
+	for _, reply := range replies {
+		if err, ok := reply.(redis.Error); ok {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (rsrbds *repositoryScopedRedisBlobDescriptorService) SetDescriptor(ctx context.Context, dgst digest.Digest, desc distribution.Descriptor) error {
