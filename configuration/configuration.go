@@ -645,6 +645,9 @@ type Proxy struct {
 	// RemoteURL is the URL of the remote registry
 	RemoteURL string `yaml:"remoteurl"`
 
+	// TrustedRealms are additional HTTPS origins trusted to issue upstream Bearer tokens.
+	TrustedRealms []string `yaml:"trustedrealms,omitempty"`
+
 	// Username of the hub user
 	Username string `yaml:"username"`
 

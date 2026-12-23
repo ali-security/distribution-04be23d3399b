@@ -1,8 +1,13 @@
 package challenge
 
 import (
+	"errors"
+	"fmt"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // FROM: https://golang.org/src/net/http/http.go
@@ -24,4 +29,101 @@ func canonicalAddr(url *url.URL) string {
 		return addr + ":" + portMap[url.Scheme]
 	}
 	return addr
+}
+
+// CanonicalOrigin returns the normalized HTTP(S) origin, or "" for an invalid origin.
+func CanonicalOrigin(u *url.URL) string {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return originWithHost(u, canonicalHost(u))
+}
+
+func canonicalHost(u *url.URL) string {
+	host := u.Hostname()
+	switch {
+	case strings.HasPrefix(u.Host, "["):
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() {
+			return ""
+		}
+		return "[" + addr.String() + "]"
+	case strings.Contains(host, ":"):
+		return ""
+	case strings.IndexFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0:
+		// Internationalized hostnames cannot be normalized without IDNA
+		// processing, so they never match a trusted origin.
+		return ""
+	default:
+		// Like net/http, use ASCII hostnames directly, including internal names.
+		return strings.ToLower(host)
+	}
+}
+
+func originWithHost(u *url.URL, host string) string {
+	if host == "" {
+		return ""
+	}
+	origin := u.Scheme + "://" + host
+	port := u.Port()
+	if port == "" || port == portMap[u.Scheme] {
+		return origin
+	}
+	return origin + ":" + port
+}
+
+// validRealmHostname checks the labels of a canonical ASCII hostname.
+func validRealmHostname(host string) bool {
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+		for _, c := range label {
+			if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// HTTPSOrigin returns the canonical origin of an HTTPS Bearer realm, or "" if invalid.
+func HTTPSOrigin(u *url.URL) string {
+	if u == nil || u.Scheme != "https" || u.User != nil || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	host := canonicalHost(u)
+	// canonicalHost has already validated bracketed IPv6 addresses. Exclude zones.
+	if strings.Contains(host, "%") || (!strings.HasPrefix(host, "[") && !validRealmHostname(host)) {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil || port[0] == '0' {
+			return ""
+		}
+	}
+	return originWithHost(u, host)
+}
+
+// TrustedRealmOrigins validates and normalizes the additional Bearer token origins.
+func TrustedRealmOrigins(remoteURL string, realms []string) (map[string]struct{}, error) {
+	if len(realms) == 0 {
+		return nil, nil
+	}
+	upstream, err := url.Parse(remoteURL)
+	if err != nil || upstream.Scheme != "https" || upstream.User != nil || CanonicalOrigin(upstream) == "" {
+		return nil, errors.New("proxy.trustedrealms requires a valid HTTPS proxy.remoteurl")
+	}
+	origins := make(map[string]struct{}, len(realms))
+	for i, raw := range realms {
+		u, err := url.Parse(raw)
+		origin := HTTPSOrigin(u)
+		// url.Parse discards an empty fragment, so check the raw delimiters.
+		if err != nil || origin == "" || strings.ContainsAny(raw, "?#") || (u.Path != "" && u.Path != "/") {
+			return nil, fmt.Errorf("proxy.trustedrealms[%d] must be an exact HTTPS origin without userinfo, a path, query or fragment", i)
+		}
+		origins[origin] = struct{}{}
+	}
+	return origins, nil
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -124,4 +125,80 @@ func testAuthChallengeConcurrent(t *testing.T, host string) {
 		}
 	}()
 	s.Wait()
+}
+
+func TestFilteringManager(t *testing.T) {
+	t.Parallel()
+
+	base := NewSimpleManager()
+	manager := NewFilteringManager(base, func(c Challenge) bool {
+		return c.Parameters["service"] == "keep.example.com"
+	})
+
+	endpoint, err := url.Parse("https://registry.example.com/v2/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := &http.Response{
+		Request: &http.Request{
+			URL: endpoint,
+		},
+		Header:     make(http.Header),
+		StatusCode: http.StatusUnauthorized,
+	}
+	resp.Header.Add("WWW-Authenticate", `Bearer realm="https://auth.example.com/token",service="keep.example.com"`)
+	resp.Header.Add("WWW-Authenticate", `Bearer realm="https://evil.example.net/token",service="drop.example.net"`)
+
+	if err := manager.AddResponse(resp); err != nil {
+		t.Fatal(err)
+	}
+
+	challenges, err := manager.GetChallenges(*endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(challenges) != 1 {
+		t.Fatalf("unexpected challenge count: got %d want 1", len(challenges))
+	}
+
+	if got := challenges[0].Parameters["service"]; got != "keep.example.com" {
+		t.Fatalf("unexpected surviving challenge service: %q", got)
+	}
+}
+
+func TestTrustedRealmOrigins(t *testing.T) {
+	const remote = "https://registry.example."
+	realms := []string{
+		"https://AUTH.example:443/", "https://auth.example", "https://my_registry:5443",
+		"https://ab--cd.internal", "https://[0:0:0:0:0:0:0:1]",
+	}
+	got, err := TrustedRealmOrigins(remote, realms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{
+		"https://auth.example": {}, "https://my_registry:5443": {}, "https://ab--cd.internal": {},
+		"https://[::1]": {},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	for _, raw := range []string{
+		"", "auth.example", "https:", "http://auth.example", "https://*.example", "https://user@auth.example",
+		"https://auth1.example,auth2.example", "https://auth;example", "https://auth..example",
+		"https://.auth.example", "https://auth.example.", "https://bücher。。example",
+		"https://auth.example:", "https://auth.example:0", "https://auth.example:99999", "https://auth.example:0443",
+		"https://[fe80::1%25eth0]", "https://auth.example/path", "https://auth.example/%2F",
+		"https://auth.example?", "https://auth.example?q", "https://auth.example#", "https://auth.example#f",
+		// Internationalized hostnames cannot be normalized without IDNA support.
+		"https://bücher.example",
+	} {
+		realms = []string{"https://valid.example", raw}
+		if _, err := TrustedRealmOrigins(remote, realms); err == nil || !strings.Contains(err.Error(), "proxy.trustedrealms[1]") {
+			t.Errorf("origin %q: got %v, want error for entry 1", raw, err)
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/distribution/reference"
@@ -26,11 +27,31 @@ type proxyingRegistry struct {
 	scheduler      *scheduler.TTLExpirationScheduler
 	remoteURL      url.URL
 	authChallenger authChallenger
+	transport      http.RoundTripper
 }
 
 // NewRegistryPullThroughCache creates a registry acting as a pull through cache
 func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy) (distribution.Namespace, error) {
+	return newRegistryPullThroughCache(ctx, registry, driver, config, http.DefaultTransport)
+}
+
+func newRegistryPullThroughCache(ctx context.Context, registry distribution.Namespace, driver driver.StorageDriver, config configuration.Proxy, tr http.RoundTripper) (distribution.Namespace, error) {
+	origins, err := challenge.TrustedRealmOrigins(config.RemoteURL, config.TrustedRealms)
+	if err != nil {
+		return nil, err
+	}
 	remoteURL, err := url.Parse(config.RemoteURL)
+	if err != nil {
+		return nil, err
+	}
+
+	challenger := &remoteAuthChallenger{
+		remoteURL:      *remoteURL,
+		trustedOrigins: origins,
+		transport:      tr,
+		cm:             challenge.NewSimpleManager(),
+	}
+	challenger.cs, err = challenger.configureAuth(ctx, config.Username, config.Password)
 	if err != nil {
 		return nil, err
 	}
@@ -93,20 +114,12 @@ func NewRegistryPullThroughCache(ctx context.Context, registry distribution.Name
 		return nil, err
 	}
 
-	cs, err := configureAuth(config.Username, config.Password, config.RemoteURL)
-	if err != nil {
-		return nil, err
-	}
-
 	return &proxyingRegistry{
-		embedded:  registry,
-		scheduler: s,
-		remoteURL: *remoteURL,
-		authChallenger: &remoteAuthChallenger{
-			remoteURL: *remoteURL,
-			cm:        challenge.NewSimpleManager(),
-			cs:        cs,
-		},
+		embedded:       registry,
+		scheduler:      s,
+		remoteURL:      *remoteURL,
+		authChallenger: challenger,
+		transport:      tr,
 	}, nil
 }
 
@@ -118,24 +131,25 @@ func (pr *proxyingRegistry) Repositories(ctx context.Context, repos []string, la
 	return pr.embedded.Repositories(ctx, repos, last)
 }
 
-func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
-	c := pr.authChallenger
-
+func (pr *proxyingRegistry) upstreamAuthorizer(ctx context.Context, repository string, tr http.RoundTripper) transport.RequestModifier {
 	tkopts := auth.TokenHandlerOptions{
-		Transport:   http.DefaultTransport,
-		Credentials: c.credentialStore(),
+		Transport:   tr,
+		Credentials: pr.authChallenger.credentialStore(),
 		Scopes: []auth.Scope{
 			auth.RepositoryScope{
-				Repository: name.Name(),
+				Repository: repository,
 				Actions:    []string{"pull"},
 			},
 		},
 		Logger: dcontext.GetLogger(ctx),
 	}
 
-	tr := transport.NewTransport(http.DefaultTransport,
-		auth.NewAuthorizer(c.challengeManager(),
-			auth.NewTokenHandlerWithOptions(tkopts)))
+	return auth.NewAuthorizer(pr.authChallenger.challengeManager(),
+		auth.NewTokenHandlerWithOptions(tkopts))
+}
+
+func (pr *proxyingRegistry) Repository(ctx context.Context, name reference.Named) (distribution.Repository, error) {
+	tr := transport.NewTransport(pr.transport, pr.upstreamAuthorizer(ctx, name.Name(), pr.transport))
 
 	localRepo, err := pr.embedded.Repository(ctx, name)
 	if err != nil {
@@ -197,7 +211,9 @@ type authChallenger interface {
 }
 
 type remoteAuthChallenger struct {
-	remoteURL url.URL
+	remoteURL      url.URL
+	trustedOrigins map[string]struct{}
+	transport      http.RoundTripper
 	sync.Mutex
 	cm challenge.Manager
 	cs auth.CredentialStore
@@ -208,7 +224,13 @@ func (r *remoteAuthChallenger) credentialStore() auth.CredentialStore {
 }
 
 func (r *remoteAuthChallenger) challengeManager() challenge.Manager {
-	return r.cm
+	return challenge.NewFilteringManager(r.cm, func(c challenge.Challenge) bool {
+		if !strings.EqualFold(c.Scheme, "bearer") {
+			return true
+		}
+		_, trusted := r.trustedRealm(c.Parameters["realm"])
+		return trusted
+	})
 }
 
 // tryEstablishChallenges will attempt to get a challenge type for the upstream if none currently exist
@@ -228,11 +250,23 @@ func (r *remoteAuthChallenger) tryEstablishChallenges(ctx context.Context) error
 	}
 
 	// establish challenge type with upstream
-	if err := ping(r.cm, remoteURL.String(), challengeHeader); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, remoteURL.String(), nil)
+	if err != nil {
 		return err
 	}
+	resp, err := auth.NewHTTPClient(r.transport).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := r.cm.AddResponse(resp); err != nil {
+		return err
+	}
+	for _, c := range challenge.ResponseChallenges(resp) {
+		r.discoveryRealm(ctx, c)
+	}
 
-	dcontext.GetLogger(ctx).Infof("Challenge established with upstream : %s %s", remoteURL, r.cm)
+	dcontext.GetLogger(ctx).Infof("Challenge established with upstream: %s", challenge.CanonicalOrigin(&remoteURL))
 	return nil
 }
 
